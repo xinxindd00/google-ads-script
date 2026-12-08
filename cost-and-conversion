@@ -1,0 +1,1805 @@
+
+/************************************************************
+ * Google Ads 每日花费与转化自动报表
+ *
+ * 【通用分享版】
+ *
+ * 账户类型：单个 Google Ads 账户
+ * 统计周期：最近30个完整自然日（不包含今天）
+ *
+ * 图表：
+ *   蓝线 = 每日广告花费
+ *   绿线 = 每日转化次数
+ *   左Y轴 = 花费
+ *   右Y轴 = 转化次数
+ *
+ * 自动功能：
+ *   1. 获取 Google Ads 每日花费和转化
+ *   2. 写入 Google Sheets
+ *   3. 生成双Y轴折线图
+ *   4. 生成邮件内嵌PNG图表
+ *   5. 自动识别潜在预算机会日期
+ *   6. 生成30天每日数据明细
+ *   7. 生成CSV附件
+ *   8. 自动发送HTML邮件
+ *
+ * 首次运行前必须填写：
+ *   SPREADSHEET_ID
+ *   EMAIL_TO
+ ************************************************************/
+
+
+// ==========================================================
+// 1. 用户配置区域
+// ==========================================================
+
+var CONFIG = {
+
+  // 【必填】自己的 Google Sheets ID
+  // 打开自己的Google Sheets，复制/d/和/edit之间的ID
+  SPREADSHEET_ID: 'PASTE_YOUR_GOOGLE_SHEETS_ID_HERE',
+
+  // 工作表名称
+  SHEET_NAME: '每日趋势',
+
+  // 【必填】自己的收件邮箱
+  EMAIL_TO: 'your-email@example.com',
+
+  // 统计最近30个完整自然日
+  DAYS: 30,
+
+  // 邮件图表尺寸
+  CHART_WIDTH: 1100,
+  CHART_HEIGHT: 520,
+
+  // 蓝色：每日花费
+  BLUE: '#2878DC',
+
+  // 绿色：每日转化
+  GREEN: '#10A58A'
+
+};
+
+
+// ==========================================================
+// 2. 主程序
+// ==========================================================
+
+function main() {
+
+  // 检查用户配置
+  validateConfig();
+
+
+  // 获取当前Google Ads账户
+  var account = AdsApp.currentAccount();
+
+  var accountName =
+    account.getName() || account.getCustomerId();
+
+  var accountId =
+    account.getCustomerId();
+
+  var currency =
+    account.getCurrencyCode();
+
+  var timeZone =
+    account.getTimeZone();
+
+
+  Logger.log('================================');
+
+  Logger.log('Google Ads每日报表开始运行');
+
+  Logger.log('账户名称：' + accountName);
+
+  Logger.log('账户ID：' + accountId);
+
+  Logger.log('币种：' + currency);
+
+  Logger.log('================================');
+
+
+  // ========================================================
+  // 3. 获取最近30个完整自然日
+  // ========================================================
+
+  var dateList = getLastNDays(
+    CONFIG.DAYS,
+    timeZone
+  );
+
+  var startDate = dateList[0];
+
+  var endDate = dateList[dateList.length - 1];
+
+
+  Logger.log(
+    '统计周期：' + startDate + ' 至 ' + endDate
+  );
+
+
+  // ========================================================
+  // 4. 初始化每日数据
+  // ========================================================
+
+  var dailyData = {};
+
+  for (var i = 0; i < dateList.length; i++) {
+
+    dailyData[dateList[i]] = {
+
+      costMicros: 0,
+
+      conversions: 0
+
+    };
+
+  }
+
+
+  // ========================================================
+  // 5. Google Ads GAQL数据查询
+  // ========================================================
+
+  var query =
+
+    'SELECT ' +
+
+    'segments.date, ' +
+
+    'metrics.cost_micros, ' +
+
+    'metrics.conversions ' +
+
+    'FROM customer ' +
+
+    'WHERE segments.date BETWEEN "' +
+
+    startDate +
+
+    '" AND "' +
+
+    endDate +
+
+    '" ' +
+
+    'ORDER BY segments.date ASC';
+
+
+  var report = AdsApp.report(query);
+
+  var rows = report.rows();
+
+
+  // ========================================================
+  // 6. 获取每日花费与转化
+  // ========================================================
+
+  while (rows.hasNext()) {
+
+    var row = rows.next();
+
+    var date = row['segments.date'];
+
+    if (!dailyData[date]) {
+
+      continue;
+
+    }
+
+
+    // Google Ads花费单位为micros
+    var costMicros = Number(
+
+      row['metrics.cost_micros'] || 0
+
+    );
+
+
+    // 每日转化次数
+    var conversions = Number(
+
+      row['metrics.conversions'] || 0
+
+    );
+
+
+    dailyData[date].costMicros += costMicros;
+
+    dailyData[date].conversions += conversions;
+
+  }
+
+
+  // ========================================================
+  // 7. 汇总每日数据
+  // ========================================================
+
+  var output = [
+
+    [
+
+      '日期',
+
+      '每日花费 (' + currency + ')',
+
+      '每日转化次数'
+
+    ]
+
+  ];
+
+
+  var totalCostMicros = 0;
+
+  var totalConversions = 0;
+
+
+  for (var j = 0; j < dateList.length; j++) {
+
+    var currentDate = dateList[j];
+
+    var currentData = dailyData[currentDate];
+
+
+    var cost =
+      currentData.costMicros / 1000000;
+
+    var conversions =
+      currentData.conversions;
+
+
+    totalCostMicros +=
+      currentData.costMicros;
+
+    totalConversions += conversions;
+
+
+    output.push([
+
+      currentDate,
+
+      cost,
+
+      conversions
+
+    ]);
+
+  }
+
+
+  var totalCost =
+    totalCostMicros / 1000000;
+
+
+  var avgCost =
+    totalCost / CONFIG.DAYS;
+
+
+  var avgConversions =
+    totalConversions / CONFIG.DAYS;
+
+
+  // ========================================================
+  // 8. 识别潜在预算机会日期
+  // ========================================================
+
+  var opportunityDays = [];
+
+
+  for (var k = 0; k < dateList.length; k++) {
+
+    var checkDate = dateList[k];
+
+    var checkData = dailyData[checkDate];
+
+
+    var checkCost =
+      checkData.costMicros / 1000000;
+
+    var checkConversions =
+      checkData.conversions;
+
+
+    // 转化高于30天日均
+    // 花费低于30天日均
+    if (
+
+      avgConversions > 0 &&
+
+      avgCost > 0 &&
+
+      checkConversions > avgConversions &&
+
+      checkCost < avgCost
+
+    ) {
+
+      opportunityDays.push({
+
+        date: checkDate,
+
+        cost: checkCost,
+
+        conversions: checkConversions,
+
+        costRatio: checkCost / avgCost,
+
+        conversionRatio:
+          checkConversions / avgConversions
+
+      });
+
+    }
+
+  }
+
+
+  // ========================================================
+  // 9. 预览模式保护
+  // ========================================================
+
+  // Google Ads预览模式下不更新表格、不发送邮件
+  // 防止朋友测试时误发邮件或覆盖数据
+
+  if (AdsApp.getExecutionInfo().isPreview()) {
+
+    Logger.log('当前为预览模式');
+
+    Logger.log('已跳过Google Sheets写入和邮件发送');
+
+    Logger.log('请正式运行脚本以生成报表');
+
+    return;
+
+  }
+
+
+  // ========================================================
+  // 10. 连接Google Sheets
+  // ========================================================
+
+  var spreadsheet = SpreadsheetApp.openById(
+
+    CONFIG.SPREADSHEET_ID
+
+  );
+
+
+  var sheet = spreadsheet.getSheetByName(
+
+    CONFIG.SHEET_NAME
+
+  );
+
+
+  // 如果工作表不存在，自动创建
+  if (!sheet) {
+
+    sheet = spreadsheet.insertSheet(
+
+      CONFIG.SHEET_NAME
+
+    );
+
+  }
+
+
+  // 清除旧数据
+  sheet.clearContents();
+
+
+  // 删除旧图表
+  var oldCharts = sheet.getCharts();
+
+  for (var m = 0; m < oldCharts.length; m++) {
+
+    sheet.removeChart(oldCharts[m]);
+
+  }
+
+
+  // ========================================================
+  // 11. 写入每日数据
+  // ========================================================
+
+  sheet.getRange(
+
+    1,
+
+    1,
+
+    output.length,
+
+    3
+
+  ).setValues(output);
+
+
+  // 表头格式
+  sheet.getRange('A1:C1')
+
+    .setFontWeight('bold')
+
+    .setBackground('#E8F0FE');
+
+
+  // 冻结第一行
+  sheet.setFrozenRows(1);
+
+
+  // 花费格式
+  sheet.getRange(
+
+    2,
+
+    2,
+
+    CONFIG.DAYS,
+
+    1
+
+  ).setNumberFormat('#,##0.00');
+
+
+  // 转化格式
+  sheet.getRange(
+
+    2,
+
+    3,
+
+    CONFIG.DAYS,
+
+    1
+
+  ).setNumberFormat('#,##0.00');
+
+
+  // 自动调整列宽
+  sheet.autoResizeColumns(1, 3);
+
+
+  // ========================================================
+  // 12. 创建Google Sheets双Y轴折线图
+  // ========================================================
+
+  var sheetChart = sheet.newChart()
+
+    .asComboChart()
+
+    .addRange(
+
+      sheet.getRange(
+
+        1,
+
+        1,
+
+        output.length,
+
+        3
+
+      )
+
+    )
+
+
+    .setOption(
+
+      'title',
+
+      '每日花费与转化（近30天）'
+
+    )
+
+
+    .setOption(
+
+      'legend',
+
+      {
+
+        position: 'top'
+
+      }
+
+    )
+
+
+    .setOption(
+
+      'hAxis',
+
+      {
+
+        title: '日期',
+
+        slantedText: true,
+
+        slantedTextAngle: 45
+
+      }
+
+    )
+
+
+    .setOption(
+
+      'vAxes',
+
+      {
+
+        // 左侧Y轴：每日花费
+        0: {
+
+          title: '每日花费 (' + currency + ')',
+
+          minValue: 0
+
+        },
+
+
+        // 右侧Y轴：每日转化
+        1: {
+
+          title: '每日转化次数',
+
+          minValue: 0
+
+        }
+
+      }
+
+    )
+
+
+    .setOption(
+
+      'seriesType',
+
+      'line'
+
+    )
+
+
+    .setOption(
+
+      'series',
+
+      {
+
+        // 蓝线：花费
+        0: {
+
+          type: 'line',
+
+          targetAxisIndex: 0,
+
+          color: CONFIG.BLUE,
+
+          lineWidth: 3,
+
+          pointSize: 4
+
+        },
+
+
+        // 绿线：转化
+        1: {
+
+          type: 'line',
+
+          targetAxisIndex: 1,
+
+          color: CONFIG.GREEN,
+
+          lineWidth: 3,
+
+          pointSize: 4
+
+        }
+
+      }
+
+    )
+
+
+    .setOption('width', 1000)
+
+    .setOption('height', 480)
+
+    .setPosition(2, 5, 0, 0)
+
+    .build();
+
+
+  sheet.insertChart(sheetChart);
+
+
+  SpreadsheetApp.flush();
+
+
+  // ========================================================
+  // 13. 生成邮件内嵌PNG图表
+  // ========================================================
+
+  var chartBlob = createEmailChart(
+
+    dateList,
+
+    dailyData,
+
+    currency
+
+  );
+
+
+  // ========================================================
+  // 14. 生成CSV附件
+  // ========================================================
+
+  var csvBlob = createCSV(
+
+    output,
+
+    startDate,
+
+    endDate
+
+  );
+
+
+  // ========================================================
+  // 15. 生成预算机会分析
+  // ========================================================
+
+  var opportunityHTML = '';
+
+  var opportunityText = '';
+
+
+  if (opportunityDays.length > 0) {
+
+    opportunityHTML =
+
+      '<h3 style="color:#10A58A;">' +
+
+      '潜在预算机会日期' +
+
+      '</h3>' +
+
+      '<p>' +
+
+      '以下日期转化高于30天日均，' +
+
+      '同时花费低于30天日均，' +
+
+      '建议进一步检查预算覆盖情况。' +
+
+      '</p>' +
+
+      '<table style="' +
+
+      'border-collapse:collapse;' +
+
+      'width:100%;' +
+
+      'font-size:13px;' +
+
+      '">' +
+
+      '<tr style="background:#E8F0FE;">' +
+
+      '<th style="padding:8px;border:1px solid #ddd;">日期</th>' +
+
+      '<th style="padding:8px;border:1px solid #ddd;">每日花费</th>' +
+
+      '<th style="padding:8px;border:1px solid #ddd;">转化次数</th>' +
+
+      '<th style="padding:8px;border:1px solid #ddd;">相对日均</th>' +
+
+      '</tr>';
+
+
+    for (var n = 0; n < opportunityDays.length; n++) {
+
+      var item = opportunityDays[n];
+
+
+      var costPercent =
+
+        (item.costRatio * 100).toFixed(0);
+
+
+      var conversionPercent =
+
+        (item.conversionRatio * 100).toFixed(0);
+
+
+      opportunityHTML +=
+
+        '<tr>' +
+
+        '<td style="padding:8px;border:1px solid #ddd;">' +
+
+        item.date +
+
+        '</td>' +
+
+        '<td style="padding:8px;border:1px solid #ddd;">' +
+
+        currency + ' ' + item.cost.toFixed(2) +
+
+        '</td>' +
+
+        '<td style="padding:8px;border:1px solid #ddd;">' +
+
+        item.conversions.toFixed(2) +
+
+        '</td>' +
+
+        '<td style="padding:8px;border:1px solid #ddd;">' +
+
+        '花费 ' + costPercent + '%；' +
+
+        '转化 ' + conversionPercent + '%' +
+
+        '</td>' +
+
+        '</tr>';
+
+
+      opportunityText +=
+
+        item.date +
+
+        ' | 花费：' +
+
+        currency + ' ' + item.cost.toFixed(2) +
+
+        ' | 转化：' +
+
+        item.conversions.toFixed(2) +
+
+        '\n';
+
+    }
+
+
+    opportunityHTML += '</table>';
+
+  } else {
+
+    opportunityHTML =
+
+      '<h3>潜在预算机会日期</h3>' +
+
+      '<p>' +
+
+      '最近30天没有发现同时满足' +
+
+      '转化高于日均、花费低于日均的日期。' +
+
+      '</p>';
+
+
+    opportunityText =
+
+      '没有发现符合条件的候选日期。\n';
+
+  }
+
+
+  // ========================================================
+  // 16. 生成邮件每日数据表
+  // ========================================================
+
+  var dailyTableHTML =
+
+    '<table style="' +
+
+    'border-collapse:collapse;' +
+
+    'width:100%;' +
+
+    'font-size:13px;' +
+
+    '">' +
+
+    '<tr style="background:#E8F0FE;">' +
+
+    '<th style="padding:8px;border:1px solid #ddd;">日期</th>' +
+
+    '<th style="padding:8px;border:1px solid #ddd;">每日花费 (' +
+
+    currency + ')</th>' +
+
+    '<th style="padding:8px;border:1px solid #ddd;">每日转化次数</th>' +
+
+    '</tr>';
+
+
+  var dailyText = '每日数据明细：\n';
+
+
+  for (var p = 1; p < output.length; p++) {
+
+    dailyTableHTML +=
+
+      '<tr>' +
+
+      '<td style="padding:7px;border:1px solid #ddd;">' +
+
+      output[p][0] +
+
+      '</td>' +
+
+      '<td style="padding:7px;border:1px solid #ddd;text-align:right;">' +
+
+      Number(output[p][1]).toFixed(2) +
+
+      '</td>' +
+
+      '<td style="padding:7px;border:1px solid #ddd;text-align:right;">' +
+
+      Number(output[p][2]).toFixed(2) +
+
+      '</td>' +
+
+      '</tr>';
+
+
+    dailyText +=
+
+      output[p][0] +
+
+      ' | ' +
+
+      currency + ' ' +
+
+      Number(output[p][1]).toFixed(2) +
+
+      ' | ' +
+
+      Number(output[p][2]).toFixed(2) +
+
+      '\n';
+
+  }
+
+
+  dailyTableHTML += '</table>';
+
+
+  // ========================================================
+  // 17. 邮件主题和HTML正文
+  // ========================================================
+
+  var spreadsheetUrl = spreadsheet.getUrl();
+
+
+  var subject =
+
+    'Google Ads每日花费与转化报表（近30天）';
+
+
+  var htmlBody =
+
+    '<div style="' +
+
+    'font-family:Arial,sans-serif;' +
+
+    'color:#333;' +
+
+    'max-width:1100px;' +
+
+    'margin:auto;' +
+
+    'line-height:1.6;' +
+
+    '">' +
+
+
+    '<h2 style="color:#2878DC;">' +
+
+    '每日花费与转化（近30天）' +
+
+    '</h2>' +
+
+
+    '<p><b>账户名称：</b>' +
+
+    escapeHtml(accountName) +
+
+    '</p>' +
+
+
+    '<p><b>账户ID：</b>' +
+
+    escapeHtml(accountId) +
+
+    '</p>' +
+
+
+    '<p><b>统计周期：</b>' +
+
+    startDate + ' 至 ' + endDate +
+
+    '</p>' +
+
+
+    '<hr>' +
+
+
+    // 图表
+    '<h3>每日花费与转化趋势</h3>' +
+
+
+    '<p>' +
+
+    '<span style="color:#2878DC;font-weight:bold;">' +
+
+    '蓝线 = 每日花费' +
+
+    '</span>；' +
+
+    '<span style="color:#10A58A;font-weight:bold;">' +
+
+    '绿线 = 每日转化次数' +
+
+    '</span>' +
+
+    '</p>' +
+
+
+    // 邮件内嵌图片
+    '<div style="width:100%;margin:15px 0;">' +
+
+    '<img ' +
+
+    'src="cid:dailyTrendChart" ' +
+
+    'alt="Google Ads每日花费与转化趋势图" ' +
+
+    'style="' +
+
+    'display:block;' +
+
+    'width:100%;' +
+
+    'max-width:1100px;' +
+
+    'height:auto;' +
+
+    'border:1px solid #eeeeee;' +
+
+    '">' +
+
+    '</div>' +
+
+
+    // 图表解读
+    '<div style="' +
+
+    'background:#F3F8FC;' +
+
+    'padding:15px;' +
+
+    'border-radius:6px;' +
+
+    'margin:15px 0;' +
+
+    '">' +
+
+
+    '<h3 style="color:#2878DC;margin-top:0;">' +
+
+    '图表解读：寻找潜在预算机会' +
+
+    '</h3>' +
+
+
+    '<p>' +
+
+    '<b style="color:#10A58A;">' +
+
+    '转化高于日均、花费低于日均' +
+
+    '</b>' +
+
+    '的日期值得重点关注。' +
+
+    '这些日期可能存在预算覆盖不足的机会。' +
+
+    '</p>' +
+
+
+    '<p>' +
+
+    '注意：左右Y轴有各自独立的刻度，' +
+
+    '不能直接比较蓝线和绿线的绝对高度。' +
+
+    '应分别与各自的30天日均水平进行比较。' +
+
+    '</p>' +
+
+
+    '</div>' +
+
+
+    '<hr>' +
+
+
+    // 预算机会
+    opportunityHTML +
+
+
+    '<hr>' +
+
+
+    // 30天汇总
+    '<h3>30天数据汇总</h3>' +
+
+
+    '<table style="' +
+
+    'border-collapse:collapse;' +
+
+    'width:100%;' +
+
+    '">' +
+
+
+    '<tr>' +
+
+    '<td style="padding:9px;border:1px solid #ddd;">' +
+
+    '30天总花费' +
+
+    '</td>' +
+
+    '<td style="padding:9px;border:1px solid #ddd;">' +
+
+    currency + ' ' + totalCost.toFixed(2) +
+
+    '</td>' +
+
+    '</tr>' +
+
+
+    '<tr>' +
+
+    '<td style="padding:9px;border:1px solid #ddd;">' +
+
+    '30天总转化次数' +
+
+    '</td>' +
+
+    '<td style="padding:9px;border:1px solid #ddd;">' +
+
+    totalConversions.toFixed(2) +
+
+    '</td>' +
+
+    '</tr>' +
+
+
+    '<tr>' +
+
+    '<td style="padding:9px;border:1px solid #ddd;">' +
+
+    '每日平均花费' +
+
+    '</td>' +
+
+    '<td style="padding:9px;border:1px solid #ddd;">' +
+
+    currency + ' ' + avgCost.toFixed(2) +
+
+    '</td>' +
+
+    '</tr>' +
+
+
+    '<tr>' +
+
+    '<td style="padding:9px;border:1px solid #ddd;">' +
+
+    '每日平均转化次数' +
+
+    '</td>' +
+
+    '<td style="padding:9px;border:1px solid #ddd;">' +
+
+    avgConversions.toFixed(2) +
+
+    '</td>' +
+
+    '</tr>' +
+
+
+    '</table>' +
+
+
+    '<hr>' +
+
+
+    // 每日详细数据
+    '<h3>30天每日花费与转化明细</h3>' +
+
+    dailyTableHTML +
+
+
+    '<hr>' +
+
+
+    // Google Sheets
+    '<h3>Google Sheets在线报表</h3>' +
+
+    '<p>' +
+
+    '<a href="' +
+
+    escapeHtml(spreadsheetUrl) +
+
+    '" style="color:#2878DC;">' +
+
+    '点击查看完整数据与折线图' +
+
+    '</a>' +
+
+    '</p>' +
+
+
+    '<p style="color:#999;font-size:12px;">' +
+
+    '本报表由Google Ads自动脚本生成。' +
+
+    '</p>' +
+
+
+    '</div>';
+
+
+  // ========================================================
+  // 18. 生成纯文本邮件
+  // ========================================================
+
+  var plainBody =
+
+    'Google Ads每日花费与转化报表\n\n' +
+
+    '账户名称：' + accountName + '\n' +
+
+    '账户ID：' + accountId + '\n' +
+
+    '统计周期：' + startDate + ' 至 ' + endDate + '\n\n' +
+
+    '30天总花费：' +
+
+    currency + ' ' + totalCost.toFixed(2) + '\n' +
+
+    '30天总转化：' +
+
+    totalConversions.toFixed(2) + '\n\n' +
+
+    '每日平均花费：' +
+
+    currency + ' ' + avgCost.toFixed(2) + '\n' +
+
+    '每日平均转化：' +
+
+    avgConversions.toFixed(2) + '\n\n' +
+
+    '潜在预算机会日期：\n' +
+
+    opportunityText + '\n' +
+
+    dailyText + '\n' +
+
+    'Google Sheets：\n' +
+
+    spreadsheetUrl;
+
+
+  // ========================================================
+  // 19. 发送邮件：内嵌PNG图表 + CSV附件
+  // ========================================================
+
+  // 检查邮件发送额度
+  var remainingQuota =
+
+    MailApp.getRemainingDailyQuota();
+
+
+  if (remainingQuota < 1) {
+
+    throw new Error(
+
+      '今日邮件发送额度不足，报表已写入Google Sheets，' +
+
+      '请检查邮件发送额度后再次运行。'
+
+    );
+
+  }
+
+
+  MailApp.sendEmail({
+
+    to: CONFIG.EMAIL_TO,
+
+    subject: subject,
+
+    body: plainBody,
+
+    htmlBody: htmlBody,
+
+    // 邮件正文内嵌图片
+    inlineImages: {
+
+      dailyTrendChart: chartBlob
+
+    },
+
+    // CSV附件
+    attachments: [
+
+      csvBlob
+
+    ],
+
+    name: 'Google Ads自动报表'
+
+  });
+
+
+  // ========================================================
+  // 20. 完成日志
+  // ========================================================
+
+  Logger.log('================================');
+
+  Logger.log('Google Ads报表生成成功！');
+
+  Logger.log('账户：' + accountName);
+
+  Logger.log('统计周期：' + CONFIG.DAYS + '天');
+
+  Logger.log('总花费：' + totalCost.toFixed(2) + ' ' + currency);
+
+  Logger.log('总转化：' + totalConversions.toFixed(2));
+
+  Logger.log('潜在预算机会日期：' + opportunityDays.length);
+
+  Logger.log('收件邮箱：' + CONFIG.EMAIL_TO);
+
+  Logger.log('Google Sheets：' + spreadsheetUrl);
+
+  Logger.log('邮件发送成功！');
+
+  Logger.log('================================');
+
+}
+
+
+
+// ==========================================================
+// 21. 创建邮件内嵌双Y轴PNG图表
+// ==========================================================
+
+function createEmailChart(dateList, dailyData, currency) {
+
+  // 创建图表数据表
+  var dataBuilder = Charts.newDataTable()
+
+    .addColumn(
+
+      Charts.ColumnType.STRING,
+
+      '日期'
+
+    )
+
+    .addColumn(
+
+      Charts.ColumnType.NUMBER,
+
+      '每日花费 (' + currency + ')'
+
+    )
+
+    .addColumn(
+
+      Charts.ColumnType.NUMBER,
+
+      '每日转化次数'
+
+    );
+
+
+  // 添加30天数据
+  for (var i = 0; i < dateList.length; i++) {
+
+    var date = dateList[i];
+
+    var shortDate =
+
+      date.substring(5).replace('-', '/');
+
+
+    var cost =
+
+      dailyData[date].costMicros / 1000000;
+
+
+    var conversions =
+
+      dailyData[date].conversions;
+
+
+    dataBuilder.addRow([
+
+      shortDate,
+
+      cost,
+
+      conversions
+
+    ]);
+
+  }
+
+
+  var dataTable = dataBuilder.build();
+
+
+  // 创建双Y轴折线图
+  var chart = Charts.newLineChart()
+
+    .setDataTable(dataTable)
+
+
+    .setOption(
+
+      'title',
+
+      '每日花费与转化（近30天）'
+
+    )
+
+
+    .setOption(
+
+      'legend',
+
+      {
+
+        position: 'top'
+
+      }
+
+    )
+
+
+    // 横坐标
+    .setOption(
+
+      'hAxis',
+
+      {
+
+        title: '日期',
+
+        slantedText: true,
+
+        slantedTextAngle: 45,
+
+        textStyle: {
+
+          fontSize: 9
+
+        }
+
+      }
+
+    )
+
+
+    // 双Y轴
+    .setOption(
+
+      'vAxes',
+
+      {
+
+        // 左轴：花费
+        0: {
+
+          title: '每日花费 (' + currency + ')',
+
+          minValue: 0,
+
+          textStyle: {
+
+            color: CONFIG.BLUE
+
+          },
+
+          titleTextStyle: {
+
+            color: CONFIG.BLUE
+
+          }
+
+        },
+
+
+        // 右轴：转化
+        1: {
+
+          title: '每日转化次数',
+
+          minValue: 0,
+
+          textStyle: {
+
+            color: CONFIG.GREEN
+
+          },
+
+          titleTextStyle: {
+
+            color: CONFIG.GREEN
+
+          }
+
+        }
+
+      }
+
+    )
+
+
+    // 两条折线绑定不同Y轴
+    .setOption(
+
+      'series',
+
+      {
+
+        // 蓝线：每日花费
+        0: {
+
+          targetAxisIndex: 0,
+
+          color: CONFIG.BLUE,
+
+          lineWidth: 3,
+
+          pointSize: 4
+
+        },
+
+
+        // 绿线：每日转化
+        1: {
+
+          targetAxisIndex: 1,
+
+          color: CONFIG.GREEN,
+
+          lineWidth: 3,
+
+          pointSize: 4
+
+        }
+
+      }
+
+    )
+
+
+    .setOption(
+
+      'chartArea',
+
+      {
+
+        left: 100,
+
+        top: 75,
+
+        width: '75%',
+
+        height: '65%'
+
+      }
+
+    )
+
+
+    .setOption(
+
+      'backgroundColor',
+
+      '#FFFFFF'
+
+    )
+
+
+    .setOption(
+
+      'width',
+
+      CONFIG.CHART_WIDTH
+
+    )
+
+
+    .setOption(
+
+      'height',
+
+      CONFIG.CHART_HEIGHT
+
+    )
+
+
+    .build();
+
+
+  // 转换为PNG图片
+  return chart.getAs('image/png')
+
+    .setName('GoogleAds_Daily_Trend_30d.png');
+
+}
+
+
+
+// ==========================================================
+// 22. 获取最近N个完整自然日
+// ==========================================================
+
+function getLastNDays(days, timeZone) {
+
+  // 根据Google Ads账户时区获取今天
+  var todayString = Utilities.formatDate(
+
+    new Date(),
+
+    timeZone,
+
+    'yyyy-MM-dd'
+
+  );
+
+
+  var parts = todayString.split('-');
+
+
+  // 转换为UTC日期，避免夏令时问题
+  var todayUtc = Date.UTC(
+
+    Number(parts[0]),
+
+    Number(parts[1]) - 1,
+
+    Number(parts[2])
+
+  );
+
+
+  var oneDay = 24 * 60 * 60 * 1000;
+
+  var dateList = [];
+
+
+  // 不包含今天
+  for (var i = days; i >= 1; i--) {
+
+    var date = new Date(
+
+      todayUtc - i * oneDay
+
+    );
+
+
+    dateList.push(
+
+      Utilities.formatDate(
+
+        date,
+
+        'GMT',
+
+        'yyyy-MM-dd'
+
+      )
+
+    );
+
+  }
+
+
+  return dateList;
+
+}
+
+
+
+// ==========================================================
+// 23. 生成CSV附件
+// ==========================================================
+
+function createCSV(output, startDate, endDate) {
+
+  var lines = [];
+
+
+  for (var i = 0; i < output.length; i++) {
+
+    var row = [];
+
+    for (var j = 0; j < output[i].length; j++) {
+
+      row.push(
+
+        csvEscape(output[i][j])
+
+      );
+
+    }
+
+    lines.push(row.join(','));
+
+  }
+
+
+  // UTF-8 BOM，方便Excel识别
+  var content =
+
+    '\uFEFF' + lines.join('\r\n');
+
+
+  return Utilities.newBlob(
+
+    content,
+
+    'text/csv',
+
+    'GoogleAds_Daily_Report_' +
+
+    startDate + '_to_' + endDate + '.csv'
+
+  );
+
+}
+
+
+
+// ==========================================================
+// 24. CSV字段转义
+// ==========================================================
+
+function csvEscape(value) {
+
+  var str = String(value);
+
+
+  if (/[",\r\n]/.test(str)) {
+
+    str = '"' +
+
+      str.replace(/"/g, '""') +
+
+      '"';
+
+  }
+
+
+  return str;
+
+}
+
+
+
+// ==========================================================
+// 25. HTML安全转义
+// ==========================================================
+
+function escapeHtml(value) {
+
+  return String(value)
+
+    .replace(/&/g, '&amp;')
+
+    .replace(/</g, '&lt;')
+
+    .replace(/>/g, '&gt;')
+
+    .replace(/"/g, '&quot;')
+
+    .replace(/'/g, '&#39;');
+
+}
+
+
+
+// ==========================================================
+// 26. 检查用户配置
+// ==========================================================
+
+function validateConfig() {
+
+  var sheetId = String(
+
+    CONFIG.SPREADSHEET_ID || ''
+
+  ).trim();
+
+
+  var email = String(
+
+    CONFIG.EMAIL_TO || ''
+
+  ).trim();
+
+
+  if (
+
+    !sheetId ||
+
+    sheetId === 'PASTE_YOUR_GOOGLE_SHEETS_ID_HERE'
+
+  ) {
+
+    throw new Error(
+
+      '请先填写自己的Google Sheets ID！'
+
+    );
+
+  }
+
+
+  if (
+
+    !email ||
+
+    email === 'your-email@example.com' ||
+
+    !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
+
+  ) {
+
+    throw new Error(
+
+      '请填写正确的收件邮箱地址！'
+
+    );
+
+  }
+
+
+  if (
+
+    CONFIG.DAYS < 1 ||
+
+    CONFIG.DAYS > 90
+
+  ) {
+
+    throw new Error(
+
+      '统计天数必须在1至90天之间！'
+
+    );
+
+  }
+
+}
